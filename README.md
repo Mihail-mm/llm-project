@@ -158,6 +158,11 @@ make eval-extraction
 
 После этого подготовьте отчёт `REPORT.pdf` по плану из [`docs/submission.md`](docs/submission.md).
 
+Для финальной сдачи используйте [единый воспроизводимый прогон](docs/final-run.md):
+он проверяет модели, заново выполняет все этапы, сохраняет происхождение результатов
+и позволяет построить отчёт непосредственно из JSON. Проверка сохранённого комплекта:
+`uv run python -m assistant.infra.submission --check`.
+
 Первые запуски `make eval` и `make index` идут долго: модель вызывается на каждый вопрос и на каждый из 92 чанков. Ответы модели сохраняются в `artifacts/llm_cache/`, и повторный запуск занимает секунды.
 
 ## Как убедиться, что всё работает
@@ -178,6 +183,9 @@ make eval-extraction
 
 Проект выполняет команда до 3 человек в одном репозитории. Каждый участник защищает проект индивидуально. Правила сдачи описаны в [`docs/submission.md`](docs/submission.md), критерии оценки – в [`docs/rubric.md`](docs/rubric.md).
 
+Состав команды и распределение ответственности за финальную сдачу приведены в
+[`docs/contributors.md`](docs/contributors.md).
+
 ## Документы
 
 | Документ | Что в нём |
@@ -188,4 +196,6 @@ make eval-extraction
 | [`docs/evaluation.md`](docs/evaluation.md) | метрики и отчёты оценщика |
 | [`docs/theory.md`](docs/theory.md) | графы знаний и Graph RAG со ссылками на статьи |
 | [`docs/submission.md`](docs/submission.md) | состав команды, что сдавать, отчёт, защита |
+| [`docs/final-run.md`](docs/final-run.md) | полный прогон, происхождение артефактов и построение отчёта |
+| [`docs/contributors.md`](docs/contributors.md) | участники, ответственность и использование ИИ |
 | [`docs/rubric.md`](docs/rubric.md) | как выставляются 20 баллов |
