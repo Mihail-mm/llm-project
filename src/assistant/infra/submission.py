@@ -45,7 +45,11 @@ def source_files(root: Path) -> dict[str, str]:
     paths = [root / name for name in ("pyproject.toml", "uv.lock", ".env.example")]
     for name, pattern in (("src", "*.py"), ("erp", "*.py"), ("erp", "*.json"), ("data", "*")):
         paths.extend(path for path in (root / name).rglob(pattern) if path.is_file())
-    return {path.relative_to(root).as_posix(): digest(path) for path in sorted(set(paths)) if path.is_file()}
+    # Git checkout может менять LF/CRLF; Python читает эти входы как текст.
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        for path in sorted(set(paths)) if path.is_file()
+    }
 
 
 def fingerprint(files: dict[str, str]) -> str:
@@ -125,6 +129,7 @@ def run_submission(root: Path, settings: Settings) -> Path:
     manifest = {
         "schema_version": 1, "run_id": run_id, "status": "running", "started_at": started.isoformat(),
         "source_revision": git_revision(root), "source_fingerprint": fingerprint(files), "source_files": files,
+        "source_hashing": "text bytes with CRLF normalized to LF",
         "python": platform.python_version(), "platform": platform.platform(),
         "dependencies": {name: importlib.metadata.version(name) for name in
                          ("httpx", "networkx", "numpy", "pydantic", "markdown-it-py")},

@@ -68,3 +68,10 @@ def test_secrets_are_not_collected_in_source_manifest(tmp_path):
     (tmp_path / ".env").write_text("LLM_API_KEY=do-not-publish")
     (tmp_path / ".env.example").write_text("LLM_MODEL=qwen3")
     assert set(source_files(tmp_path)) == {".env.example"}
+
+
+def test_checkout_line_endings_do_not_invalidate_source_fingerprint(completed_run):
+    root, artifacts = completed_run
+    path = root / "src/assistant/app.py"
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    assert not verify_run(root, artifacts)
