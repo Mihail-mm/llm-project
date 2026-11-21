@@ -281,13 +281,22 @@ def _claim_entities(text: str, position: int) -> tuple[set[str], set[str]]:
 def _predicate_field(text: str, position: int) -> str | None:
     """Тип утверждения «цена детали составляет N» даже без единицы измерения."""
     clause = re.split(r"[;!?\n]|\.(?!\d)|,(?=\s)", text[:position])[-1]
-    if not re.search(r"\b(?:составляет|составляют|равен|равна|равно|равны|равняется|равняются)\s*[:=—-]?\s*$",
-                     clause, re.IGNORECASE):
+    predicate = r"\b(?:составляет|составляют|равен|равна|равно|равны|равняется|равняются)\b"
+    if not re.search(predicate + r"\s*[:=—-]?\s*$", clause, re.IGNORECASE):
         return None
-    fields = list(re.finditer(r"\b(?:цена|стоимость|остаток|в наличии|на складе)\b", clause, re.IGNORECASE))
-    if not fields:
-        return None
-    return "price_rub" if fields[-1].group().lower() in {"цена", "стоимость"} else "qty"
+    start = 0
+    for conjunction in re.finditer(r"\b(?:и|а|но)\b", clause, re.IGNORECASE):
+        preceding = _without_codes(clause[start:conjunction.start()])
+        if re.search(rf"{predicate}\s*[:=—-]?\s*{_NUMBER}", preceding, re.IGNORECASE):
+            # После законченного факта начинается новое утверждение; при этом
+            # «цена P-1042 и P-1043 составляет ...» остаётся общей ценой деталей.
+            start = conjunction.end()
+    clause = clause[start:]
+    fields = list(re.finditer(r"\b(?:цена|стоимость|остаток)\b", clause, re.IGNORECASE))
+    if fields:
+        # «На складе» уточняет место цены, но не меняет предмет утверждения.
+        return "price_rub" if fields[-1].group().lower() in {"цена", "стоимость"} else "qty"
+    return "qty" if re.search(r"\b(?:в наличии|на складе)\b", clause, re.IGNORECASE) else None
 
 
 def _records(results: list[dict], field: str) -> list[dict]:
@@ -437,8 +446,10 @@ def unsupported(answer: str, question: str, results: list[dict]) -> list[str]:
     # даже когда единица вынесена в заголовок списка.
     units = rf"\s*(?:{_PRICE_UNIT}|{_QUANTITY_UNIT})"
     for match in re.finditer(_NUMBER, answer):
-        if _in_table(answer, match.start()) or re.match(units, answer[match.end():], re.IGNORECASE):
+        if _in_table(answer, match.start()):
             continue
+        # Сказуемое задаёт поле и при наличии единицы: «цена составляет 3 шт.»
+        # не становится подтверждённой ценой из-за совпадения со складским остатком.
         field = _predicate_field(answer, match.start())
         if field:
             records = price_records if field == "price_rub" else stock_records
@@ -450,6 +461,8 @@ def unsupported(answer: str, question: str, results: list[dict]) -> list[str]:
             )
             if not valid:
                 errors.append(match.group())
+            continue
+        if re.match(units, answer[match.end():], re.IGNORECASE):
             continue
         prefix = answer[:match.start()]
         warehouse_value = re.search(rf"{WAREHOUSE_PATTERN}\s*[:=—-]?\s*$", prefix, re.IGNORECASE)

@@ -1,6 +1,7 @@
 """Цикл агента. Требования FR-7, FR-8, FR-9 и FR-10."""
 
 import json
+import re
 from collections.abc import Callable
 
 from assistant.agent.grounding import (
@@ -34,7 +35,7 @@ create_service_order используй только когда пользова
 """
 
 
-def _observations(steps: list[ToolStep]) -> str:
+def _observations(steps: list[ToolStep], *, include_answers: bool = True) -> str:
     """Детерминированный итог при лимите шагов или запросе подтверждения."""
     statements = []
     for step in steps:
@@ -51,8 +52,10 @@ def _observations(steps: list[ToolStep]) -> str:
             elif result.get("error_type") == "rejected":
                 action = "создание заказа" if step.tool == "create_service_order" else "запрос"
                 statements.append(f"ERP отклонила {action}.")
+            elif step.tool == "create_service_order":
+                statements.append("Создание заказа не подтверждено ERP.")
             continue
-        if result.get("answer"):
+        if include_answers and result.get("answer"):
             statements.append(str(result["answer"]))
         if "price_rub" in result:
             statements.append(f"Цена {result.get('part_id', '')}: {result['price_rub']} руб.")
@@ -62,9 +65,31 @@ def _observations(steps: list[ToolStep]) -> str:
             )
         if result.get("discontinued"):
             statements.append(f"Деталь {result.get('part_id', '')} снята с производства.")
-        if result.get("order_id"):
+        if step.tool == "create_service_order" and result.get("order_id"):
             statements.append(f"Заказ {result['order_id']} создан.")
     return " ".join(dict.fromkeys(statements))
+
+
+def _failed_order_report(steps: list[ToolStep]) -> tuple[str, bool] | None:
+    """После неудачного оформления статус задаёт инструмент, а не свободный ответ LLM."""
+    if not any(step.tool == "create_service_order" and step.error for step in steps):
+        return None
+    erp_steps = [step for step in steps if step.tool in {"get_price", "check_stock"}]
+    statements = [_observations(erp_steps, include_answers=False)]
+    created = False
+    for step in steps:
+        if step.tool != "create_service_order":
+            continue
+        statement = _observations([step], include_answers=False)
+        if step.error:
+            parts = [code for code in find_codes(str(step.args.get("part_id", ""))) if code.startswith("P-")]
+            label = " " + ", ".join(parts) if parts else ""
+            statement = f"Неудачная попытка оформления{label}: {statement}"
+        else:
+            created = True
+        statements.append(statement)
+    # Историческая ошибка не отменяет успешную квитанцию следующей попытки.
+    return " ".join(statement for statement in statements if statement), not created
 
 
 def run_agent(
@@ -100,8 +125,12 @@ def run_agent(
             and "данные erp получить не удалось" not in text.lower()
         ):
             text += " Данные ERP получить не удалось."
-        for result in results:
-            if result.get("order_id") and not result.get("error") and result["order_id"] not in text:
+        for step in steps:
+            result = step.result or {}
+            if (
+                step.tool == "create_service_order" and not step.error
+                and result.get("order_id") and result["order_id"] not in text
+            ):
                 text += f" Заказ {result['order_id']} создан."
         return AgentResult(text.strip(), steps=steps, sources=sorted(sources), refused=refused)
 
@@ -109,6 +138,10 @@ def run_agent(
         response = llm.chat(messages, tools=TOOL_SCHEMAS)
         messages.append(response.as_message())
         if not response.tool_calls:
+            failed_order = _failed_order_report(steps)
+            if failed_order is not None:
+                text, refused = failed_order
+                return finish(text, refused=refused)
             answer = response.content.strip()
             for attempt in range(2):
                 errors = unsupported(answer, question, results)
@@ -202,6 +235,16 @@ def run_agent(
                     cache[key] = value
                 step.result = cache[key]
                 step.error = step.result.get("error")
+                if call.name == "create_service_order" and not step.error:
+                    order_id = step.result.get("order_id")
+                    if (
+                        not isinstance(order_id, str) or re.fullmatch(r"SO-\d+", order_id) is None
+                        or step.result.get("status", "created") != "created" or step.result.get("refused")
+                    ):
+                        # Отсутствие корректной квитанции не доказывает отсутствие
+                        # побочного эффекта: сообщаем неопределённый исход, не успех.
+                        step.error = "ERP не подтвердила создание заказа"
+                        step.result = {**step.result, "error": step.error, "error_type": "unconfirmed"}
             except (ValueError, TypeError) as exc:
                 step.error = str(exc)
                 step.result = {"error": step.error}
@@ -218,6 +261,10 @@ def run_agent(
                 )
             messages.append(tool_message(call, step.result))
 
+    failed_order = _failed_order_report(steps)
+    if failed_order is not None:
+        text, refused = failed_order
+        return finish(text + " Работа прервана: исчерпан лимит вызовов инструментов.", refused=refused)
     observed = _observations(steps)
     if unsupported(observed, question, results):
         observed = ""
