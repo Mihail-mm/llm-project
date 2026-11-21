@@ -145,3 +145,21 @@ def test_different_generation_parameters_are_rejected(partial_cache):
     write_json(path, manifest)
     with pytest.raises(ValueError, match="Параметры"):
         seed_chat_cache(source, target, runtime)
+
+
+def test_new_test_file_invalidates_previous_validation_fingerprint(completed_run):
+    root, artifacts = completed_run
+    (root / "tests").mkdir()
+    (root / "tests/test_new_case.py").write_text("def test_new_case():\n    assert True\n")
+    assert any("изменились после" in error for error in verify_run(root, artifacts))
+
+
+def test_repeated_cache_reuse_keeps_ancestor_manifests(partial_cache):
+    source, target, runtime = partial_cache
+    ancestor = source / "cache_seed_manifest.json"
+    write_json(ancestor, {"run_id": "original", "runtime_capture_note": "recorded explicitly"})
+    seed = seed_chat_cache(source, target, runtime)
+    checksum = digest(ancestor)
+    name = f"cache_seed_ancestor_{checksum}.json"
+    assert seed["ancestor_manifests"] == {name: checksum}
+    assert (target / name).read_bytes() == ancestor.read_bytes()

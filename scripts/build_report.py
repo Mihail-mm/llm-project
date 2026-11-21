@@ -91,6 +91,10 @@ def build() -> None:
          "с исходным документом и словарём. Это ограничивает выдуманные факты, но может снижать полноту. "
          "Граф объединяет повторяющиеся сущности и хранит источники, конфликты и частоты отказов. "
          "Сообщества выделяются по графу, их сводки строятся на подтверждённых фактах.")
+    text("Примеры в промпте охватывают комплектацию, узлы, ошибки, регламенты, фактические отказы "
+         "и замены. Модель должна возвращать код модели отдельно от названия линейки. "
+         "Линейки и поставщики дополнительно проверяются на явное упоминание в документе, "
+         "с учётом падежных форм. Одного присутствия имени в словаре недостаточно.")
     text("Local-поиск выбирает пути между опорными сущностями и продолжает направленные REPLACED_BY "
          "до актуальной детали. Global использует map/reduce по сводкам. Агент отдельно вызывает "
          "поиск и ERP, проверяет аргументы, ограничивает шаги и повторяет недоступные ERP-запросы. "
@@ -147,7 +151,8 @@ def build() -> None:
     else:
         text("Кеш в начале запуска пуст.")
     text("Стоимость выражена числом вызовов и токенов. Повторные запросы могут обслуживаться из кеша и учитываются "
-         "как обычные вызовы для сравнения режимов. Денежная стоимость локальной модели не рассчитывалась.")
+         "как обычные вызовы для сравнения режимов. Эти счётчики относятся к генерации; "
+         "стоимость эмбеддингов отдельно не измерялась. Денежная стоимость локальной модели не рассчитывалась.")
     text("Показатели пустых извлечений и детализация extraction_by_chunk позволяют отличить "
          "редкий граф от ошибок поиска. Одна только низкая полнота не доказывает ошибку промпта: "
          "нужно разделять пропуски модели, отбрасывание проверками, объединение и выбор контекста. "
@@ -166,20 +171,49 @@ def build() -> None:
         options = [(mode, row, baseline[row["id"]]) for mode in ("local", "global") for row in reports[mode]["rows"]
                    if row["type"] != "tool" and row["correct"] == advantage
                    and baseline[row["id"]]["correct"] != advantage]
+        reason = ("В этом примере граф даёт верный ответ, а baseline ошибается." if advantage
+                  else "В этом примере baseline даёт верный ответ, а режим графа ошибается.")
+        if not options and not advantage:
+            options = [(mode, row, baseline[row["id"]]) for mode in ("global", "local")
+                       for row in reports[mode]["rows"] if row["type"] != "tool"
+                       and row["correct"] and baseline[row["id"]]["correct"]
+                       and row["llm_calls"] > baseline[row["id"]]["llm_calls"]]
+            reason = "Оба ответа верны, но режим графа требует больше вызовов модели: здесь он уступает по стоимости."
         if not options:
             options = [("local", row, baseline[row["id"]]) for row in reports["local"]["rows"]
                        if row["type"] != "tool" and row["id"] not in {item[1]["id"] for item in selected}]
-        selected.append(options[0])
-    for mode, row, flat in selected:
+            reason = ("Пример с требуемым направлением различия не найден; "
+                      "ниже приведён фактический результат другого вопроса.")
+        selected.append((*options[0], reason))
+    for mode, row, flat, reason in selected:
         text(f"{row['id']} ({row['type']}): {row['question']}", "HeadingRu")
+        text(reason, "SmallRu")
         text(f"baseline: верно={flat['correct']}, Recall источников={flat['source_recall']}. "
+             f"Вызовы={flat['llm_calls']}, токены={flat['tokens']}. "
              f"Ответ: {flat['answer'][:850]}", "SmallRu")
         text(f"{mode}: верно={row['correct']}, Recall источников={row['source_recall']}. "
+             f"Вызовы={row['llm_calls']}, токены={row['tokens']}. "
              f"Ответ: {row['answer'][:850]}", "SmallRu")
         text(f"Источники {mode}: {', '.join(row['sources']) or 'нет'}. "
              "Сравнение относится к этому вопросу и данной модели; полные ответы сохранены в rows.", "SmallRu")
     story.append(PageBreak())
     heading(5, "Наблюдавшиеся ошибки")
+    gold = json.loads((ROOT / "data/gold_dev.json").read_text(encoding="utf-8"))
+    empty_gold = [doc_id for doc_id, expected in gold.items() if expected["relations"]
+                  and not sum(row["relations"] for row in index["extraction_by_chunk"]
+                              if row["doc_id"] == doc_id)]
+    extraction_errors = int(bool(empty_gold))
+    if empty_gold:
+        doc_id = empty_gold[0]
+        expected = gold[doc_id]["relations"]
+        dropped = sum(row["dropped"] for row in index["extraction_by_chunk"] if row["doc_id"] == doc_id)
+        text(f"Ошибка 1: извлечение и проверка связей, {doc_id}", "HeadingRu")
+        text(f"Эталон требует {len(expected)} связей, но после извлечения и проверок не сохранено ни одной. "
+             f"Число отброшенных элементов: {dropped}. Пример пропущенной связи: "
+             + " / ".join(expected[0]) + ".", "SmallRu")
+        text("Такой документ не добавляет нужный путь в граф. Это наблюдаемый сбой этапа извлечения; "
+             "одни счётчики не позволяют разделить пропуск модели и отбрасывание конкретной связи. "
+             "Проверка воспроизводится по data/gold_dev.json и extraction_by_chunk в index_stats.json.", "SmallRu")
     failures = [(mode, row) for mode in ("agent", "local", "global", "baseline") for row in reports[mode]["rows"]
                 if not row["correct"] and (mode == "agent" or row["type"] != "tool")]
     chosen, ids = [], set()
@@ -187,9 +221,9 @@ def build() -> None:
         if item[1]["id"] not in ids:
             chosen.append(item)
             ids.add(item[1]["id"])
-        if len(chosen) == 3:
+        if len(chosen) == 3 - extraction_errors:
             break
-    for number, (mode, row) in enumerate(chosen, 1):
+    for number, (mode, row) in enumerate(chosen, 1 + extraction_errors):
         text(f"Ошибка {number}: {mode}, {row['id']}", "HeadingRu")
         text(row["question"])
         rejected = [step for step in row["steps"] if step.get("error")]
@@ -200,8 +234,8 @@ def build() -> None:
         text("Ответ: " + row["answer"][:650], "SmallRu")
         if rejected:
             text("Ошибка инструмента: " + str(rejected[0]["error"]), "SmallRu")
-    if len(chosen) < 3:
-        text(f"В этом прогоне найдено только {len(chosen)} ошибок с различными вопросами; "
+    if len(chosen) + extraction_errors < 3:
+        text(f"В этом прогоне разобрано только {len(chosen) + extraction_errors} различных ошибок; "
              "дополнительные не выдумывались.")
     story.append(PageBreak())
     heading(6, "Границы системы")

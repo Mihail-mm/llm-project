@@ -42,9 +42,9 @@ def write_json(path: Path, value: dict) -> None:
 
 
 def source_files(root: Path) -> dict[str, str]:
-    """Включает код, зависимости и входные данные; исключает секреты и результаты."""
+    """Включает код, тесты, зависимости и входные данные; исключает секреты и результаты."""
     paths = [root / name for name in ("pyproject.toml", "uv.lock", ".env.example")]
-    for name, pattern in (("src", "*.py"), ("erp", "*.py"), ("erp", "*.json"), ("data", "*")):
+    for name, pattern in (("src", "*.py"), ("tests", "*.py"), ("erp", "*.py"), ("erp", "*.json"), ("data", "*")):
         paths.extend(path for path in (root / name).rglob(pattern) if path.is_file())
     # Git checkout может менять LF/CRLF; Python читает эти входы как текст.
     return {
@@ -146,11 +146,21 @@ def seed_chat_cache(source: Path, staging: Path, runtime: dict) -> dict:
         copied[name] = checksum
     if not copied:
         raise ValueError("В исходном запуске нет пригодных ответов генерации")
+    ancestors = {}
+    for path in [source / "cache_seed_manifest.json", *sorted(source.glob("cache_seed_ancestor_*.json"))]:
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        checksum = hashlib.sha256(raw).hexdigest()
+        name = f"cache_seed_ancestor_{checksum}.json"
+        (staging / name).write_bytes(raw)
+        ancestors[name] = checksum
     (staging / "cache_seed_manifest.json").write_bytes(manifest_bytes)
     return {
         "source_run_id": previous["run_id"], "source_revision": previous["source_revision"],
         "source_fingerprint": previous["source_fingerprint"],
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "artifacts": copied,
+        "ancestor_manifests": ancestors,
     }
 
 
