@@ -8,6 +8,7 @@ from assistant.infra.submission import (
     REQUIRED,
     digest,
     fingerprint,
+    seed_chat_cache,
     source_files,
     verify_run,
     write_json,
@@ -75,3 +76,72 @@ def test_checkout_line_endings_do_not_invalidate_source_fingerprint(completed_ru
     path = root / "src/assistant/app.py"
     path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
     assert not verify_run(root, artifacts)
+
+
+@pytest.fixture
+def partial_cache(tmp_path):
+    source, target = tmp_path / "previous", tmp_path / "next"
+    target.mkdir()
+    runtime = {"ollama_version": "test", "models": {EXPECTED_MODEL: {"digest": "same-model"}}}
+    manifest = {
+        "status": "running", "run_id": "previous-run", "source_revision": "old-code",
+        "source_fingerprint": "old-inputs", "runtime": runtime,
+        "parameters": {"seed": 7, "temperature": 0},
+    }
+    write_json(source / "run_manifest.json", manifest)
+    write_json(source / "llm_cache" / ("a" * 64 + ".json"), {
+        "model": EXPECTED_MODEL, "choices": [{"message": {"content": "real saved response"}}],
+    })
+    write_json(source / "llm_cache" / ("b" * 64 + ".json"), {"embedding": [0.1, 0.2]})
+    return source, target, runtime
+
+
+def test_partial_run_seeds_only_identical_model_chat_responses(partial_cache):
+    source, target, runtime = partial_cache
+    seed = seed_chat_cache(source, target, runtime)
+    name = "llm_cache/" + "a" * 64 + ".json"
+    assert seed["source_run_id"] == "previous-run"
+    assert seed["artifacts"] == {name: digest(source / name)}
+    assert (target / name).read_bytes() == (source / name).read_bytes()
+    assert not (target / "llm_cache" / ("b" * 64 + ".json")).exists()
+    assert digest(target / "cache_seed_manifest.json") == digest(source / "run_manifest.json")
+
+
+def test_cache_from_different_runtime_is_rejected(partial_cache):
+    source, target, runtime = partial_cache
+    with pytest.raises(ValueError, match="digest"):
+        seed_chat_cache(source, target, {**runtime, "ollama_version": "other"})
+
+
+@pytest.mark.parametrize("field,value", [("model", "other-model"), ("name", "not-a-cache-key.json")])
+def test_wrong_model_or_invalid_cache_key_is_rejected(partial_cache, field, value):
+    source, target, runtime = partial_cache
+    path = source / "llm_cache" / ("a" * 64 + ".json")
+    if field == "name":
+        path.rename(path.with_name(value))
+    else:
+        response = json.loads(path.read_text())
+        response[field] = value
+        write_json(path, response)
+    with pytest.raises(ValueError):
+        seed_chat_cache(source, target, runtime)
+
+
+def test_tampered_completed_cache_is_rejected(partial_cache):
+    source, target, runtime = partial_cache
+    path = source / "run_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(status="complete", artifacts={"llm_cache/" + "a" * 64 + ".json": "wrong-hash"})
+    write_json(path, manifest)
+    with pytest.raises(ValueError, match="Хеш"):
+        seed_chat_cache(source, target, runtime)
+
+
+def test_different_generation_parameters_are_rejected(partial_cache):
+    source, target, runtime = partial_cache
+    path = source / "run_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["parameters"]["seed"] = 42
+    write_json(path, manifest)
+    with pytest.raises(ValueError, match="Параметры"):
+        seed_chat_cache(source, target, runtime)

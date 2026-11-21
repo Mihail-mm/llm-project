@@ -9,6 +9,7 @@ import hashlib
 import importlib.metadata
 import json
 import platform
+import re
 import shutil
 import subprocess
 from dataclasses import replace
@@ -117,7 +118,43 @@ def verify_run(root: Path, artifacts: Path) -> list[str]:
     return errors
 
 
-def run_submission(root: Path, settings: Settings) -> Path:
+def seed_chat_cache(source: Path, staging: Path, runtime: dict) -> dict:
+    """Переносит только ответы той же модели; LLMClient сверяет точный ключ запроса."""
+    manifest_bytes = (source / "run_manifest.json").read_bytes()
+    previous = json.loads(manifest_bytes)
+    if previous.get("runtime") != runtime:
+        raise ValueError("Версия Ollama или digest моделей в кеше отличаются от текущих")
+    if previous.get("parameters", {}).get("seed") != SEED or previous["parameters"].get("temperature") != 0:
+        raise ValueError("Параметры генерации кеша отличаются от текущих")
+    copied = {}
+    for path in sorted((source / "llm_cache").glob("*.json")):
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            raise ValueError(f"Некорректное имя файла кеша: {path.name}")
+        raw = path.read_bytes()
+        checksum = hashlib.sha256(raw).hexdigest()
+        name = "llm_cache/" + path.name
+        if previous.get("status") == "complete" and previous.get("artifacts", {}).get(name) != checksum:
+            raise ValueError(f"Хеш исходного кеша не совпадает с manifest: {name}")
+        response = json.loads(raw)
+        if "choices" not in response:
+            continue  # Эмбеддинги пересчитываются: в их кеше нет поля model.
+        if response.get("model") != EXPECTED_MODEL:
+            raise ValueError(f"В кеше ответ другой модели: {path.name}")
+        target = staging / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        copied[name] = checksum
+    if not copied:
+        raise ValueError("В исходном запуске нет пригодных ответов генерации")
+    (staging / "cache_seed_manifest.json").write_bytes(manifest_bytes)
+    return {
+        "source_run_id": previous["run_id"], "source_revision": previous["source_revision"],
+        "source_fingerprint": previous["source_fingerprint"],
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "artifacts": copied,
+    }
+
+
+def run_submission(root: Path, settings: Settings, reuse_chat_cache: Path | None = None) -> Path:
     root = root.resolve()
     destination = settings.artifacts_dir.resolve()
     started = datetime.now(UTC)
@@ -139,6 +176,10 @@ def run_submission(root: Path, settings: Settings) -> Path:
     write_json(staging / "run_manifest.json", manifest)
     try:
         manifest["runtime"] = model_identity(settings)
+        if reuse_chat_cache is not None:
+            manifest["cache_seed"] = seed_chat_cache(reuse_chat_cache.resolve(), staging, manifest["runtime"])
+            manifest["cache_policy"] = "verified_chat_cache_seed; identical_requests_only; embeddings_fresh"
+        write_json(staging / "run_manifest.json", manifest)
         with httpx.Client(timeout=10, trust_env=False) as client:
             response = client.get(settings.erp_url.rstrip("/") + "/health")
             response.raise_for_status()
@@ -208,10 +249,14 @@ def main() -> None:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--run", action="store_true")
     action.add_argument("--check", action="store_true")
+    parser.add_argument("--reuse-chat-cache", type=Path, metavar="RUN_DIR",
+                        help="Кеш ответов из предыдущего запуска на той же модели; все этапы выполняются заново")
     args = parser.parse_args()
+    if args.check and args.reuse_chat_cache:
+        parser.error("--reuse-chat-cache применяется только с --run")
     settings = Settings.from_env()
     if args.run:
-        run_submission(Path.cwd(), settings)
+        run_submission(Path.cwd(), settings, args.reuse_chat_cache)
     else:
         errors = verify_run(Path.cwd(), settings.artifacts_dir)
         if errors:
