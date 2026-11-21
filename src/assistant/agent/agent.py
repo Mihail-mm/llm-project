@@ -10,6 +10,7 @@ from assistant.agent.grounding import (
     requested_warehouses,
     unsupported,
 )
+from assistant.agent.markdown_text import visible_markdown_text
 from assistant.agent.tools import TOOL_SCHEMAS, validate_arguments
 from assistant.graphrag.search import NOT_FOUND
 from assistant.infra.erp_client import ErpNotFound, ErpRejected, ErpUnavailable
@@ -89,7 +90,7 @@ def run_agent(
     results: list[dict] = []
     cache: dict[str, dict] = {}
     messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": question}]
-    allowed_codes = set(find_codes(question))
+    allowed_codes = set(find_codes(visible_markdown_text(question)))
     quantities = requested_quantities(question)
     warehouses = requested_warehouses(question)
 

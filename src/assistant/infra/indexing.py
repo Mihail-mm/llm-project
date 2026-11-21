@@ -34,6 +34,13 @@ def build_index(settings: Settings, llm, log: Callable[[str], None] = print) -> 
         "communities": len(communities),
         "dropped": sum(result.dropped for result in results),
         "conflicts": graph.graph.get("conflicts", 0),
+        "chunks_without_entities": sum(not result.entities for result in results),
+        "chunks_without_relations": sum(not result.relations for result in results),
+        "extraction_by_chunk": [
+            {"chunk_id": result.chunk_id, "doc_id": result.doc_id, "entities": len(result.entities),
+             "relations": len(result.relations), "dropped": result.dropped}
+            for result in results
+        ],
         "llm": llm.stats.as_dict(),
     }
     _dump(settings.artifacts_dir / "index_stats.json", stats)

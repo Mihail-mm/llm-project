@@ -228,6 +228,20 @@ def evidence_text(result: dict) -> str:
     return "\n".join(values)
 
 
+def _section_entities(text: str, position: int) -> tuple[set[str], set[str]]:
+    """Идентификаторы из действующих Markdown-заголовков с учётом их уровня."""
+    headings = []
+    for match in re.finditer(r"(?m)^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+)?\s*$", text[:position]):
+        level = len(match.group(1))
+        while headings and headings[-1][0] >= level:
+            headings.pop()
+        title = match.group(2)
+        headings.append((level, {code for code in find_codes(title) if code.startswith("P-")}, find_warehouses(title)))
+    parts = next((parts for _, parts, _ in reversed(headings) if parts), set())
+    warehouses = next((warehouses for _, _, warehouses in reversed(headings) if warehouses), set())
+    return parts, warehouses
+
+
 def _claim_entities(text: str, position: int) -> tuple[set[str], set[str]]:
     """Идентификаторы количественного факта и его однозначного заголовка."""
     text = re.sub(
@@ -258,7 +272,22 @@ def _claim_entities(text: str, position: int) -> tuple[set[str], set[str]]:
         heading_warehouses = find_warehouses(heading)
         if len(heading_warehouses) == 1:
             warehouses = heading_warehouses
+    section_parts, section_warehouses = _section_entities(text, position)
+    parts = parts or section_parts
+    warehouses = warehouses or section_warehouses
     return parts, warehouses
+
+
+def _predicate_field(text: str, position: int) -> str | None:
+    """Тип утверждения «цена детали составляет N» даже без единицы измерения."""
+    clause = re.split(r"[;!?\n]|\.(?!\d)|,(?=\s)", text[:position])[-1]
+    if not re.search(r"\b(?:составляет|составляют|равен|равна|равно|равны|равняется|равняются)\s*[:=—-]?\s*$",
+                     clause, re.IGNORECASE):
+        return None
+    fields = list(re.finditer(r"\b(?:цена|стоимость|остаток|в наличии|на складе)\b", clause, re.IGNORECASE))
+    if not fields:
+        return None
+    return "price_rub" if fields[-1].group().lower() in {"цена", "стоимость"} else "qty"
 
 
 def _records(results: list[dict], field: str) -> list[dict]:
@@ -409,6 +438,18 @@ def unsupported(answer: str, question: str, results: list[dict]) -> list[str]:
     units = rf"\s*(?:{_PRICE_UNIT}|{_QUANTITY_UNIT})"
     for match in re.finditer(_NUMBER, answer):
         if _in_table(answer, match.start()) or re.match(units, answer[match.end():], re.IGNORECASE):
+            continue
+        field = _predicate_field(answer, match.start())
+        if field:
+            records = price_records if field == "price_rub" else stock_records
+            allowed = prices if field == "price_rub" else stock
+            value = _number(match.group())
+            valid = (
+                _matches_value(value, *_claim_entities(answer, match.start()), records, field)
+                if records else value in allowed
+            )
+            if not valid:
+                errors.append(match.group())
             continue
         prefix = answer[:match.start()]
         warehouse_value = re.search(rf"{WAREHOUSE_PATTERN}\s*[:=—-]?\s*$", prefix, re.IGNORECASE)
