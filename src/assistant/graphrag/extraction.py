@@ -1,9 +1,11 @@
 """Извлечение сущностей и связей из чанка. Требование FR-1."""
 
 import json
+import re
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+from assistant.graphrag.prompts import EXTRACTION_GUIDANCE
 from assistant.infra.config import vocabulary
 from assistant.infra.grounding import CODE_TYPES, canonical_name, find_codes
 from assistant.infra.llm import LLMClient
@@ -66,6 +68,15 @@ _EXAMPLE = {
 }
 
 
+def _named_in_document(name: str, text: str) -> bool:
+    """У закрытых имён линеек/поставщиков допускаются падежные окончания."""
+    if name.endswith("а"):
+        pattern = re.escape(name[:-1]) + r"(?:а|ы|и|е|у|ой|ою)"
+    else:
+        pattern = re.escape(name) + r"(?:а|у|ом|е)?"
+    return re.search(rf"(?<!\w){pattern}(?!\w)", text, re.IGNORECASE) is not None
+
+
 def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
     """Возвращает сущности и связи чанка строго по схеме графа.
 
@@ -97,6 +108,7 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
         },
         {"role": "user", "content": f"Документ: {chunk.doc_id}\n<document>\n{chunk.text}\n</document>"},
     ]
+    messages[0]["content"] += "\n" + EXTRACTION_GUIDANCE
     result = ExtractionResult(chunk.chunk_id, chunk.doc_id)
     for attempt in range(2):
         response = llm.chat(messages, json_schema=EXTRACTION_SCHEMA, max_tokens=4096)
@@ -119,6 +131,8 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
     def grounded(kind: str, raw: str) -> Entity | None:
         name = canonical_name(kind, raw, names)
         if name is None or (kind in CODE_TYPES and name not in present_codes):
+            return None
+        if kind in {"ProductLine", "Supplier"} and not _named_in_document(name, chunk.text):
             return None
         return Entity(kind, name)
 
